@@ -16,10 +16,17 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
   const [historicalPrices, setHistoricalPrices] = useState({}); // { ticker: [{ date, price }] }
   const [storedHistoricalValues, setStoredHistoricalValues] = useState([]); // Pre-calculated portfolio values from DB
 
-  // Fetch historical prices for all positions
+  // Fetch historical prices for all tickers (from both current positions AND all transactions)
+  // This ensures we have historical prices for any stock that was ever held
   useEffect(() => {
     const fetchHistoricalPrices = async () => {
-      if (!positions || positions.length === 0) {
+      // Get tickers from both current positions and all transactions
+      // This ensures we have prices for stocks that were bought and sold
+      const positionTickers = positions ? positions.map(p => p.ticker) : [];
+      const transactionTickers = transactions ? transactions.map(tx => tx.ticker) : [];
+      const allTickers = [...new Set([...positionTickers, ...transactionTickers])];
+
+      if (allTickers.length === 0) {
         setHistoricalPrices({});
         return;
       }
@@ -27,8 +34,8 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
       setLoading(true);
       const priceMap = {};
 
-      // Get unique tickers from positions
-      const tickers = [...new Set(positions.map(p => p.ticker))];
+      // Get unique tickers from both positions and transactions
+      const tickers = allTickers;
 
       // Calculate date range we need (last 5 years should be enough)
       const today = new Date();
@@ -162,7 +169,7 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
     };
 
     fetchHistoricalPrices();
-  }, [positions]);
+  }, [positions, transactions]);
 
   // Fetch pre-calculated historical portfolio values from database
   useEffect(() => {
@@ -401,35 +408,53 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
       const interestSinceLastUpdate = runningCash * dailyInterestRate * Math.max(0, daysSinceLastUpdate);
       const currentInterestEarned = totalInterestEarned + interestSinceLastUpdate;
 
-      // Calculate portfolio value at this date
-      // Formula: Sum of (shares owned * closing price on that date) for each position
+      // Calculate portfolio value at this date using historical prices from Supabase
+      // FORMULA: positions_value = Σ (shares × close_price) for each position
+      // The close_price comes from the historical_stock_prices table in Supabase
       let positionsValue = 0;
       const currentIsToday = isToday; // Capture isToday for use in forEach
       const positionDetails = []; // Track individual position values for debugging
-      
+
       Object.entries(positionHistory).forEach(([ticker, pos]) => {
         if (pos.shares > 0) {
-          // Get the closing price for this date (or most recent trading day)
+          // Get the closing price for this date from Supabase historical_stock_prices table
+          // For weekends/holidays, use the most recent trading day's close price
           const closingPrice = getPriceForDate(ticker, dateStr, currentIsToday);
-          
+
           let positionValue = 0;
           if (closingPrice !== null && closingPrice > 0) {
-            // Use the actual closing price: shares * closing price
+            // CORRECT FORMULA: shares × close price from Supabase
             positionValue = pos.shares * closingPrice;
             positionsValue += positionValue;
-            positionDetails.push({ ticker, shares: pos.shares, price: closingPrice, value: positionValue });
+            positionDetails.push({
+              ticker,
+              shares: pos.shares,
+              closePrice: closingPrice,
+              value: positionValue,
+              source: currentIsToday ? 'current_price' : 'historical_stock_prices'
+            });
           } else {
-            // Fallback: if no historical price available, use average cost
-            // This should only happen if historical prices haven't loaded yet
+            // Fallback: if no historical price available in Supabase, use average cost
+            // This should only happen if historical prices haven't been fetched yet
             const avgCost = pos.totalCost / pos.shares;
             positionValue = pos.shares * avgCost;
             positionsValue += positionValue;
-            
+
             // Log warning if we expected to have historical prices
             if (!currentIsToday && historicalPrices[ticker] && Object.keys(historicalPrices[ticker]).length > 0) {
               const availableDates = Object.keys(historicalPrices[ticker]).sort();
-              console.warn(`⚠ Using average cost for ${ticker} on ${dateStr} - no price found. First available: ${availableDates[0]}, Last: ${availableDates[availableDates.length - 1]}`);
+              console.warn(`⚠ No close price in Supabase for ${ticker} on ${dateStr} - using average cost. Data range: ${availableDates[0]} to ${availableDates[availableDates.length - 1]}`);
+            } else if (!currentIsToday) {
+              console.warn(`⚠ No historical prices loaded for ${ticker} - using average cost for ${dateStr}`);
             }
+
+            positionDetails.push({
+              ticker,
+              shares: pos.shares,
+              avgCost: avgCost,
+              value: positionValue,
+              source: 'fallback_avg_cost'
+            });
           }
         }
       });
@@ -532,16 +557,19 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
     return dataPoints;
   }, [portfolio, transactions, selectedPeriod, currentPrices, historicalPrices, positions, loading]);
 
-  // Use stored historical values if available, otherwise use calculated values
+  // Always use calculated values from historical prices in Supabase
+  // This ensures portfolio values are correctly calculated as: shares × close price
+  // The calculatePortfolioHistory uses historical prices from the historical_stock_prices table
   useEffect(() => {
-    if (storedHistoricalValues && storedHistoricalValues.length > 0) {
-      // Use pre-calculated values from database
-      setHistoricalData(storedHistoricalValues);
-    } else {
-      // Fallback to calculated values
+    // Only update when we have calculated values and historical prices are loaded
+    if (!loading && calculatePortfolioHistory && calculatePortfolioHistory.length > 0) {
       setHistoricalData(calculatePortfolioHistory);
+      console.log(`✓ Using calculated portfolio history with ${calculatePortfolioHistory.length} data points (based on historical prices from Supabase)`);
+    } else if (!loading && (!calculatePortfolioHistory || calculatePortfolioHistory.length === 0)) {
+      // No transactions yet - keep historical data empty
+      setHistoricalData([]);
     }
-  }, [storedHistoricalValues, calculatePortfolioHistory]);
+  }, [calculatePortfolioHistory, loading]);
 
   const formatCurrency = (value) => {
     if (value >= 1000000) {
@@ -794,8 +822,8 @@ const PortfolioValueChart = ({ portfolio, positions, transactions, currentPrices
 
       <div className="mt-4 text-xs text-gray-500">
         <p>Cash interest calculated at {(CASH_INTEREST_RATE * 100).toFixed(2)}% annual rate (based on Fed Funds Rate).</p>
-        <p>Historical values use actual historical stock prices to show portfolio value fluctuations over time.</p>
-        {loading && <p className="text-blue-600 mt-1">Loading historical price data...</p>}
+        <p>Portfolio values calculated as: <strong>shares × close price</strong> from historical stock prices stored in database.</p>
+        {loading && <p className="text-blue-600 mt-1">Loading historical price data from database...</p>}
       </div>
     </div>
   );
